@@ -9,6 +9,8 @@ import { supabase } from '../lib/supabase'
 import { qc } from '../lib/companyScope'
 import { useUser } from '../lib/auth'
 import { getDocType } from '../lib/docgen'
+import { postIncomingDocStock } from '../lib/docStock'
+import { getCompany } from '../lib/companyConfig'
 import { kyivDateOfTs } from '../lib/dates'
 import { formatAmount, plural } from '../utils/format'
 import { Button, Menu, Segmented, EmptyState, TableSkeleton, useToast } from '../components/ui'
@@ -61,6 +63,31 @@ export default function DocumentsNew({ rows, loading, q, setQ, typeFilter, setTy
     }
     setBulkBusy('')
     toast(lastErr ? `Позначено ${done} із ${ids.length}: ${lastErr.message}` : `Позначено ${done} ${plural(done, ['документ', 'документи', 'документів'])}`, lastErr ? { type: 'error' } : undefined)
+    setChecked(new Set()); reload()
+  }
+  // Провести вибрані ПРИХІДНІ накладні на склад за розпізнаними позиціями (вже проведені — пропускаються)
+  const postStock = async () => {
+    const ids = [...checked].filter(id => rows.find(d => d.id === id)?.type === 'incomingWaybill')
+    if (!ids.length) { toast('Серед вибраних немає прихідних накладних', { type: 'error' }); return }
+    setBulkBusy('stock')
+    const isVatPayer = (await getCompany().catch(() => null))?.isVatPayer !== false
+    let posted = 0, skipped = 0, positions = 0, vatFixed = 0
+    const errs = []
+    for (const id of ids) {
+      const { data: doc } = await qc('documents').select('id, type, doc_number, doc_date, warehouse_date, amount, vat_amount, ocr_data').eq('id', id).maybeSingle()
+      if (!doc) continue
+      const r = await postIncomingDocStock(doc, { userId: user?.id, isVatPayer }).catch(e => ({ created: 0, failures: [e.message] }))
+      if (r.skipped) skipped++
+      if (r.created) { posted++; positions += r.created }
+      if (r.vatFixed) vatFixed++
+      if (r.failures?.length) errs.push(`№${doc.doc_number || '—'}: ${r.failures.join('; ')}`)
+    }
+    setBulkBusy('')
+    const msg = `На склад: ${posted} ${plural(posted, ['накладна', 'накладні', 'накладних'])}, ${positions} поз.`
+      + (vatFixed ? ` · у ${vatFixed} ціни переведено без ПДВ` : '')
+      + (skipped ? ` · пропущено ${skipped} (вже проведені або без позицій)` : '')
+      + (errs.length ? ` · помилки: ${errs.join(' | ')}` : '')
+    toast(msg, errs.length ? { type: 'error' } : undefined)
     setChecked(new Set()); reload()
   }
   const pickPeriod = (k) => { setPeriod(k); if (k !== 'custom') { const [a, b] = periodRange(k); setDateFrom(a); setDateTo(b) } }
@@ -129,6 +156,8 @@ export default function DocumentsNew({ rows, loading, q, setQ, typeFilter, setTy
               <b>Вибрано {checked.size}</b>
               <Button size="sm" variant="brand" icon="ti-check" loading={bulkBusy === 'v'} onClick={() => bulk('v')}>Позначити перевіреними</Button>
               <Button size="sm" variant="secondary" loading={bulkBusy === 's'} onClick={() => bulk('s')}>Позначити підписаними</Button>
+              {[...checked].some(id => rows.find(d => d.id === id)?.type === 'incomingWaybill') &&
+                <Button size="sm" variant="secondary" icon="ti-building-warehouse" loading={bulkBusy === 'stock'} onClick={postStock}>Провести на склад</Button>}
               <button type="button" className="dcn-bulk-x" onClick={() => setChecked(new Set())}>Скасувати</button>
             </div>
           )}

@@ -8,19 +8,23 @@ import { DOCUMENT_TYPES, getDocType } from '../lib/docgen'
 import { fmt } from '../lib/fmt'
 import { dirFromType, typeFromOcr, buildDocFileName } from './DocModal'
 import { todayKyiv } from '../lib/dates'
+import { postIncomingDocStock } from '../lib/docStock'
+import { getCompany } from '../lib/companyConfig'
 
 // Масове завантаження: КОЖЕН файл = окремий документ. Якщо такий документ уже є в системі (той самий тип і №;
 // контрагент — якщо розпізнано), за замовчуванням файл ПРИКРІПЛЮЄТЬСЯ до нього як підписаний скан
 // (documents.signed_scan_url, is_signed) — без нового документа. Інакше (на відміну від DocModal,
 // де кілька файлів = сторінки одного документа). Кожен файл розпізнається окремо,
 // далі — список-черга з полями + попередження про можливий дубль + чекбокс.
-// Batch створює лише рядки в `documents` (без авто-рухів складу — їх вмикають
-// окремо, відкривши картку документа: списання OUT задвоюється надто легко).
+// Прихідні накладні (за галочкою «Оприбуткувати на склад», типово увімкнено) одразу проводяться
+// на склад за розпізнаними позиціями (lib/docStock). Видаткові — лише документ: списання OUT
+// масово не проводимо (задвоюється надто легко) — його вмикають у картці документа.
 export default function BatchDocUploadModal({ user, onClose, onSaved }) {
   const [items, setItems] = useState([]) // { id, file, status, form, dup, include, error }
   const [busy, setBusy] = useState(false)
   const [phase, setPhase] = useState('pick') // pick | review | saving | done
   const [progress, setProgress] = useState('')
+  const [stockIn, setStockIn] = useState(true)   // оприбуткувати прихідні на склад одразу
 
   const mapOcr = (data, matcher) => {
     const m = matcher({ counterparty: data.contractor, edrpou: data.edrpou })
@@ -101,7 +105,8 @@ export default function BatchDocUploadModal({ user, onClose, onSaved }) {
   const saveAll = async () => {
     setBusy(true); setPhase('saving')
     const toSave = items.filter(it => it.include && it.form)
-    let ok = 0, fail = 0
+    let ok = 0, fail = 0, posted = 0, postFail = 0
+    const isVatPayer = stockIn ? (await getCompany().catch(() => null))?.isVatPayer !== false : true
     for (let i = 0; i < toSave.length; i++) {
       const it = toSave[i]
       setProgress(`Збереження ${i + 1}/${toSave.length}: ${it.form.file_name}`)
@@ -129,16 +134,24 @@ export default function BatchDocUploadModal({ user, onClose, onSaved }) {
           doc_role: getDocType(it.form.type)?.direction || 'incoming',
           ocr_data: it.form, uploaded_by: user?.id || null, posted: true,
         }
-        let { error } = await qc('documents').insert(withCompany(ins))
-        if (error && /posted/.test(error.message || '')) { const { posted, ...rest } = ins; ({ error } = await qc('documents').insert(withCompany(rest))) }
+        let { data: saved, error } = await qc('documents').insert(withCompany(ins)).select('id').single()
+        if (error && /posted/.test(error.message || '')) { const { posted, ...rest } = ins; ({ data: saved, error } = await qc('documents').insert(withCompany(rest)).select('id').single()) }
         if (error) throw error
         ok++
+        if (stockIn && ins.type === 'incomingWaybill' && saved?.id && (it.form.items || []).length) {
+          setProgress(`Оприбуткування ${i + 1}/${toSave.length}: ${it.form.file_name}`)
+          const r = await postIncomingDocStock({ ...ins, id: saved.id, ocr_data: it.form }, { userId: user?.id, isVatPayer })
+            .catch(e => ({ created: 0, failures: [e.message] }))
+          if (r.created) posted++
+          if (r.failures?.length) { postFail++; setItems(prev => prev.map(x => x.id === it.id ? { ...x, stockErr: `Не проведено на склад: ${r.failures.join('; ')}` } : x)) }
+          else setItems(prev => prev.map(x => x.id === it.id ? { ...x, stockOk: `на склад: ${r.created} поз.${r.vatFixed ? ' (ціни переведено без ПДВ)' : ''}` } : x))
+        }
       } catch (e) {
         fail++
         setItems(prev => prev.map(x => x.id === it.id ? { ...x, error: e.message } : x))
       }
     }
-    setProgress(`Збережено: ${ok}${fail ? ` · помилок: ${fail}` : ''}`)
+    setProgress(`Збережено: ${ok}${posted ? ` · оприбутковано на склад: ${posted}` : ''}${fail ? ` · помилок: ${fail}` : ''}${postFail ? ` · не проведено на склад: ${postFail} (див. рядки)` : ''}`)
     setBusy(false); setPhase('done')
     if (ok) onSaved?.()
   }
@@ -213,6 +226,8 @@ export default function BatchDocUploadModal({ user, onClose, onSaved }) {
                           <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 2 }}>є: №{it.dup.doc_number || '—'}{it.dup.doc_date ? ` від ${it.dup.doc_date.split('-').reverse().join('.')}` : ''}{it.dup.amount != null ? ` · ${fmt(it.dup.amount)}` : ''}{it.dup.contractors?.name ? ` · ${it.dup.contractors.name}` : ''}{it.dup.signed_scan_url ? ' · скан уже є — замінимо' : ''}</div>
                         </>}
                         {it.status === 'done' && it.dup?.where === 'batch' && <span style={{ color: 'var(--amber, #b45309)' }} title="Дубль у цій пачці"><i className="ti ti-copy" /> дубль у пачці</span>}
+                        {it.stockOk && <span style={{ display: 'block', fontSize: 11, color: 'var(--green)' }}><i className="ti ti-building-warehouse" /> {it.stockOk}</span>}
+                        {it.stockErr && <span style={{ display: 'block', fontSize: 11, color: 'var(--red, #dc2626)', wordBreak: 'break-word' }}>{it.stockErr}</span>}
                         {it.status === 'error' && (() => { const x = explainAiError(it.error); return (
                           <span style={{ color: 'var(--red, #dc2626)', display: 'block' }} title={x.raw}>
                             <i className="ti ti-alert-triangle" /> OCR не вдалось
@@ -227,7 +242,13 @@ export default function BatchDocUploadModal({ user, onClose, onSaved }) {
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginTop: 16 }}>
-              <span style={{ color: 'var(--text2)', fontSize: 13 }}>Обрано до збереження: <b>{selCount}</b> з {items.length}</span>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <span style={{ color: 'var(--text2)', fontSize: 13 }}>Обрано до збереження: <b>{selCount}</b> з {items.length}</span>
+                {phase !== 'done' && <label style={{ fontSize: 13, display: 'flex', gap: 6, alignItems: 'center', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={stockIn} disabled={busy} onChange={e => setStockIn(e.target.checked)} />
+                  Оприбуткувати прихідні накладні на склад
+                </label>}
+              </div>
               <div style={{ display: 'flex', gap: 8 }}>
                 <button className="btn" onClick={onClose} disabled={busy}>{phase === 'done' ? 'Закрити' : 'Скасувати'}</button>
                 {phase !== 'done' && <button className="btn btn-primary" onClick={saveAll} disabled={busy || !selCount || doneCount < items.length}><i className="ti ti-device-floppy" /> Зберегти обрані ({selCount}{attachCount ? `, з них скан до наявних: ${attachCount}` : ''})</button>}
