@@ -4,6 +4,7 @@
 import { qc } from './companyScope'
 import { supabase } from './supabase'
 import { fetchAll } from './fetchAll'
+import { kyivDateOfTs } from './dates'
 
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100
 const EPS = 0.0001
@@ -14,9 +15,18 @@ const isOutgoingAct = (d) => d.type === 'serviceAct' && (d.doc_role === 'outgoin
 // Список наших документів реалізації (видаткові + вихідні акти) для вибору
 export async function listOutgoingDocs() {
   // усі документи (раніше .limit(3000) сервер обрізав до 1000) → сортуємо від найновіших
-  const data = (await fetchAll(() => qc('documents')
+  const raw = await fetchAll(() => qc('documents')
     .select('id, type, doc_role, direction, doc_number, doc_date, amount, contractor_id, created_at')
-    .in('type', ['waybill', 'serviceAct'])))
+    .in('type', ['waybill', 'serviceAct']))
+  // Дату в документі інколи лишають порожньою (щоб дописати від руки) — тоді такий документ випадав із
+  // будь-якого періоду. Беремо дату складського руху, інакше — дату створення (за Києвом).
+  const noDate = raw.filter(d => !d.doc_date).map(d => d.id)
+  const movDate = {}
+  for (let i = 0; i < noDate.length; i += 200) {
+    const { data: ms } = await qc('stock_movements').select('document_id, date').in('document_id', noDate.slice(i, i + 200))
+    ;(ms || []).forEach(m => { if (m.date && (!movDate[m.document_id] || m.date < movDate[m.document_id])) movDate[m.document_id] = m.date })
+  }
+  const data = raw.map(d => d.doc_date ? d : { ...d, doc_date: movDate[d.id] || kyivDateOfTs(d.created_at), dateGuessed: true })
     .sort((a, b) => (b.doc_date || '').localeCompare(a.doc_date || '') || (b.created_at || '').localeCompare(a.created_at || ''))
   const docs = (data || []).filter(d => d.type === 'waybill' || isOutgoingAct(d))
   const ids = [...new Set(docs.map(d => d.contractor_id).filter(Boolean))]
