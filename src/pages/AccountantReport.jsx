@@ -262,7 +262,7 @@ export default function AccountantReport({ ctl = null } = {}) {
                   <tr key={x.id} onClick={() => build(x.id)} style={{ borderTop: '1px solid var(--border)', cursor: 'pointer', background: sel === x.id ? '#F4F2FA' : undefined }}>
                     <td style={TD}><span style={{ fontSize: 11, padding: '1px 6px', borderRadius: 6, background: x.type === 'serviceAct' ? '#E8F4EC' : '#EEF0FB', color: x.type === 'serviceAct' ? '#2E7D4F' : '#3B4BA8' }}>{x.type === 'serviceAct' ? 'Акт' : 'Видаткова'}</span></td>
                     <td style={{ ...TD, fontWeight: sel === x.id ? 700 : 500 }}>{x.doc_number || '(без №)'}</td>
-                    <td style={TD}>{d(x.doc_date)}</td>
+                    <td style={TD} title={x.dateGuessed ? 'У документі дата не вказана — взято дату відвантаження' : undefined}>{d(x.doc_date)}{x.dateGuessed ? ' *' : ''}</td>
                     <td style={TD}>{x.contractorName}</td>
                     <td style={{ ...TD, textAlign: 'right', whiteSpace: 'nowrap' }}>{fmt(x.amount)} грн</td>
                   </tr>
