@@ -132,14 +132,17 @@ export async function resolveProduct(name, unit, price, userId, sku = null) {
   // Бекфіл артикулу/ціни для знайденого продукту (артикул лише якщо ще порожній)
   const backfill = async (id) => {
     if (price) await supabase.from('products').update({ buy_price: price }).eq('id', id).is('buy_price', null)
-    if (skuT) await supabase.from('products').update({ sku: skuT }).eq('id', id).is('sku', null)
+    if (skuT && !isUktzed) await supabase.from('products').update({ sku: skuT }).eq('id', id).is('sku', null)
   }
 
   // 0. Збіг за артикулом (точний) — найнадійніший.
   //    ЗАХИСТ: матчимо лише якщо артикул схожий на реальний код (містить цифру).
   //    Інакше бренд у полі артикулу (напр. AI поставив «Мега-Кабель» усім кабелям)
   //    зліплює зовсім різні товари в один. Реальні артикули майже завжди мають цифру.
-  const skuLooksReal = skuT && /\d/.test(skuT)
+  //    Код УКТЗЕД (напр. 8471300000 / «8471 30 00 00» — однаковий для ВСІХ ноутбуків) — не артикул:
+  //    OCR інколи кладе його в «артикул», і різні товари (ноутбук/телефон/телевізор) склеювались в один.
+  const isUktzed = skuT && /^\d{4}\s?\d{2}\s?\d{2}\s?\d{2}$/.test(skuT)
+  const skuLooksReal = skuT && /\d/.test(skuT) && !isUktzed
   if (skuLooksReal) {
     const { data: bySku } = await supabase.from('products')
       .select('id').eq('sku', skuT).eq('status', 'active').limit(1).maybeSingle()
@@ -186,7 +189,7 @@ export async function resolveProduct(name, unit, price, userId, sku = null) {
   // 4. Створити новий продукт + alias
   const { data: newProd, error: insErr } = await supabase.from('products').insert({
     name: name.trim(),
-    sku: skuT,
+    sku: isUktzed ? null : skuT,
     unit: unit || 'шт',
     buy_price: price || null,
     status: 'active',
