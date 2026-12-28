@@ -117,6 +117,8 @@ export async function computeProfitability(companyId, companyIsVat, from, to) {
       }
       // чи є вхідний ПДВ по товару (куплено в платника ПДВ) — для «ПДВ до сплати»
       const hasInputVat = await computeInputVat(prodIds)
+      // частка собівартості кожного продажу, що прийшла від платника ПДВ (по партіях FIFO)
+      const vatShare = await computeVatShareByOut(moves.map(m => m.id))
 
       const movesByDoc = {}
       moves.forEach(m => { (movesByDoc[m.document_id] ||= []).push(m) })
@@ -135,7 +137,10 @@ export async function computeProfitability(companyId, companyIsVat, from, to) {
           const buySum = r2(qty * buyUnit)
           const profit = r2(sellSum - buySum)
           const outVat = companyIsVat ? r2(sellSum * VAT) : 0
-          const inVat = companyIsVat && hasInputVat[m.product_id] ? r2(buySum * VAT) : 0
+          // податковий кредит — лише з партій, куплених у платника ПДВ (ФОП-неплатник ПДВ кредиту не дає);
+          // якщо партії не розподілені (немає прихідної) — як раніше, за ознакою товару
+          const share = vatShare[m.id] ?? (hasInputVat[m.product_id] ? 1 : 0)
+          const inVat = companyIsVat ? r2(buySum * share * VAT) : 0
           const vatToPay = r2(outVat - inVat)
           return {
             productId: m.product_id, name: pInfo[m.product_id]?.name || '—', unit: pInfo[m.product_id]?.unit || 'шт',
@@ -217,6 +222,43 @@ async function loadActCosts(acts, companyIsVat) {
 }
 
 // Чи має товар вхідний ПДВ (куплений у платника ПДВ): прихідна з vat_amount>0
+// По кожному OUT-руху: частка (0..1) його FIFO-собівартості з прихідних із ПДВ. Партія-збірка розкривається
+// на компоненти (їхні прихідні). OUT без розподілу партій — немає в результаті (фолбек на ознаку товару).
+export async function computeVatShareByOut(outIds) {
+  const res = {}
+  if (!outIds.length) return res
+  const allocs = await fetchAllIn(() => qc('stock_allocations').select('out_movement_id, in_movement_id, qty, unit_cost'), 'out_movement_id', outIds)
+  if (!allocs.length) return res
+  const inIds = [...new Set(allocs.map(a => a.in_movement_id))]
+  const ins = await fetchAllIn(() => qc('stock_movements').select('id, document_id, assembly_id'), 'id', inIds)
+  const inById = Object.fromEntries(ins.map(m => [m.id, m]))
+  // збірки: частка ПДВ-собівартості компонентів
+  const asmIds = [...new Set(ins.map(m => m.assembly_id).filter(Boolean))]
+  const asmShare = {}
+  if (asmIds.length) {
+    const compOuts = await fetchAllIn(() => qc('stock_movements').select('id, assembly_id').eq('type', 'out'), 'assembly_id', asmIds)
+    const compShare = await computeVatShareByOut(compOuts.map(m => m.id))
+    const compAllocs = await fetchAllIn(() => qc('stock_allocations').select('out_movement_id, qty, unit_cost'), 'out_movement_id', compOuts.map(m => m.id))
+    const costByOut = {}
+    compAllocs.forEach(a => { costByOut[a.out_movement_id] = (costByOut[a.out_movement_id] || 0) + (Number(a.qty) || 0) * (Number(a.unit_cost) || 0) })
+    const acc = {}
+    compOuts.forEach(o => { const c = costByOut[o.id] || 0; const x = (acc[o.assembly_id] ||= { all: 0, vat: 0 }); x.all += c; x.vat += c * (compShare[o.id] || 0) })
+    Object.entries(acc).forEach(([id, x]) => { asmShare[id] = x.all > 0 ? x.vat / x.all : 0 })
+  }
+  const docIds = [...new Set(ins.map(m => m.document_id).filter(Boolean))]
+  const docs = docIds.length ? await fetchAllIn(() => qc('documents').select('id, vat_amount'), 'id', docIds) : []
+  const vatDoc = Object.fromEntries(docs.map(d => [d.id, (Number(d.vat_amount) || 0) > 0.5]))
+  const acc = {}
+  allocs.forEach(a => {
+    const m = inById[a.in_movement_id]
+    const cost = (Number(a.qty) || 0) * (Number(a.unit_cost) || 0)
+    const sh = m?.assembly_id ? (asmShare[m.assembly_id] || 0) : (m?.document_id && vatDoc[m.document_id] ? 1 : 0)
+    const x = (acc[a.out_movement_id] ||= { all: 0, vat: 0 }); x.all += cost; x.vat += cost * sh
+  })
+  Object.entries(acc).forEach(([id, x]) => { if (x.all > 0) res[id] = x.vat / x.all })
+  return res
+}
+
 async function computeInputVat(prodIds) {
   const res = {}
   if (!prodIds.length) return res
