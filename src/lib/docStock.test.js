@@ -17,3 +17,11 @@ describe('netPriceFactor', () => {
     expect(netPriceFactor([{ quantity: 20, unitPrice: 23995 }], { amount: 479900, vatAmount: 79983.33, isVatPayer: false })).toBe(1)
   })
 })
+
+describe('netPriceFactor — видаткова ЦОП НПУ б/н01', () => {
+  it('ціни з ПДВ у видатковій → без ПДВ', () => {
+    const items = [{ quantity: 1, unitPrice: 3852979.75 }, { quantity: 4, unitPrice: 442771.79 }, { quantity: 36, unitPrice: 270118.91 }]
+    const k = netPriceFactor(items, { amount: 15348347.67, vatAmount: 2558057.95 })
+    expect(Math.round(3852979.75 * k * 100) / 100).toBe(3210816.46)
+  })
+})

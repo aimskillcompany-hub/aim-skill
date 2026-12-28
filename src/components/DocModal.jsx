@@ -6,6 +6,8 @@ import { extractDocumentMulti, explainAiError } from '../lib/ai'
 import { fetchArticles } from '../lib/articles'
 import { getContractorMatcher } from '../lib/contractorMatch'
 import { resolveProduct, createStockMovement } from '../lib/stockService'
+import { netPriceFactor } from '../lib/docStock'
+import { getCompany } from '../lib/companyConfig'
 import { DOCUMENT_TYPES, getDocType } from '../lib/docgen'
 import { fmt } from '../lib/fmt'
 import ContractorSelect from './ui/ContractorSelect'
@@ -279,10 +281,15 @@ export default function DocModal({ user, existingDoc, autoOcr = true, orderId, o
     const failures = []
     const productIds = []
     let created = 0
+    // Ціни в рухах складу — без ПДВ (для платника ПДВ). Якщо OCR узяв ціни з ПДВ (сума позицій = сума документа
+    // з ПДВ, напр. видаткова ЦОП НПУ б/н01) — переводимо в без ПДВ, інакше реалізація у звітах завищена на ПДВ.
+    const isVatPayer = (await getCompany().catch(() => null))?.isVatPayer !== false
+    const k = netPriceFactor(form.items || [], { amount: form.amount, vatAmount: form.vat_amount, isVatPayer })
     for (const [idx, it] of (form.items || []).entries()) {
       const qty = Number(it.quantity ?? it.qty) || 0
       if (!qty || !it.name) { if (it.name) failures.push(`«${it.name}»: немає кількості`); continue }
-      const price = Number(it.unit_price ?? it.unitPrice ?? it.price) || null
+      const rawPrice = Number(it.unit_price ?? it.unitPrice ?? it.price) || null
+      const price = rawPrice ? Math.round(rawPrice * k * 100) / 100 : null
       try {
         // закупівельну ціну в довідник — лише з прихідних (у видатковій це ціна продажу)
         const resolved = await resolveProduct(it.name, it.unit, stockDir === 'in' ? price : null, user?.id, it.sku ?? it.code ?? null)
@@ -291,7 +298,7 @@ export default function DocModal({ user, existingDoc, autoOcr = true, orderId, o
         productIds.push(productId)
         await createStockMovement({
           productId, type: stockDir, quantity: qty, price,
-          total: Number(it.amount) || (price ? qty * price : null),
+          total: k === 1 ? (Number(it.amount) || (price ? qty * price : null)) : (price ? Math.round(qty * price * 100) / 100 : null),
           // прихід — на дату оприбуткування, якщо її виправлено (warehouse_date не скидається перезбереженням)
           documentId, date: stockDir === 'in' && whDate ? whDate : form.date, description: `${getDocType(form.type)?.label}: ${it.name}`.slice(0, 200), userId: user?.id,
           docLine: idx + 1,
